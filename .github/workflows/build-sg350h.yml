@@ -1,0 +1,300 @@
+# ImmortalWrt 云编译：STAR SG350H（中兴 ZX279133 平台）
+# 放置路径：仓库根目录 .github/workflows/build-sg350h.yml（必须是带点的 .github，另有一份不带点的 github/workflows 不会触发 Actions）
+#
+# 适配依据（本仓库 target/linux/zte/image/pon-onus.mk）：
+#     define Device/star_sg350h
+#     $(Device/zte-xgpon-onu-zxboot-ubi)    <- 32MiB zxboot kernel1 纯 FIT 槽 + 211MiB 共享 UBI
+#     DEVICE_VENDOR := STAR / DEVICE_MODEL := SG350H
+#     DEVICE_DTS := zx279133-star-sg350h
+#     DEVICE_DTS_CONFIG := conf@00080002
+#     IMAGES := sysupgrade.bin（sysupgrade-tar | append-metadata）
+#     硬件：1×2.5G（GPY211C）+ 3×1G + USB + 10G XG-PON/10G-EPON 光口，无 Wi-Fi
+#     产物：*-squashfs-sysupgrade.bin + *-initramfs-kernel.bin（USES_SEPARATE_INITRAMFS 自动置位）
+
+name: Build ImmortalWrt (STAR SG350H)
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_config:
+        description: "追加到 .config 的配置行（可留空）"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "构建完成后自动发布 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Release 标签（留空则自动使用 sg350h-<运行编号>）"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "sg350h-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: immortalwrt-sg350h-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      DEVICE: star_sg350h
+      TARGET_DIR: zte/zx279133
+      EXTRA: ${{ github.event.inputs.extra_config }}
+      RELEASE_TAG: ${{ (github.event_name == 'push' && github.ref_name) || (github.event.inputs.release_tag != '' && github.event.inputs.release_tag) || format('sg350h-{0}-{1}', github.run_number, github.run_attempt) }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 释放磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 环境检查
+        run: |
+          df -h /
+          nproc
+          free -h
+
+      - name: 安装编译依赖
+        shell: bash
+        run: |
+          sudo apt-get update
+          PKGS=(
+            build-essential bison flex gettext texinfo libncurses-dev
+            unzip rsync bc scons python3 python3-pip python3-setuptools
+            python3-ply python3-pyelftools python3-docutils python3-dev
+            git subversion libssl-dev libelf-dev libltdl-dev libtool
+            autoconf automake pkg-config gawk gperf wget cpio patch
+            device-tree-compiler ccache ecj fastjar libglib2.0-dev
+            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
+            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
+            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
+            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
+            p7zip-full msmtp nano xxd
+          )
+          # Ubuntu 24.04 无独立 xxd 包（随 vim-common 提供），失败不影响构建
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
+            echo "批量安装失败，逐个重试"
+            for p in "${PKGS[@]}"; do
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
+            done
+          }
+
+      - name: 缓存下载目录
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sg350h-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-sg350h-
+            dl-
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-sg350h-${{ github.run_id }}
+          restore-keys: |
+            ccache-sg350h-
+
+      - name: 更新并安装 feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 校验板级支持存在
+        run: |
+          test -f target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts \
+            || { echo "缺少 DTS：zx279133-star-sg350h.dts，仓库分支不对或未同步"; exit 1; }
+          grep -q 'Device/star_sg350h' target/linux/zte/image/pon-onus.mk \
+            || { echo "pon-onus.mk 中没有 star_sg350h 定义"; exit 1; }
+          echo "板级支持检查通过"
+
+      - name: 生成 .config（SG350H）
+        run: |
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_CCACHE=y"
+            # SG350H 无 Wi-Fi：显式关闭全部无线栈，避免被 DEVICE_PACKAGES 之外的东西带进来
+            echo "# CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi is not set"
+            echo "# CONFIG_PACKAGE_kmod-mt7915e is not set"
+            echo "# CONFIG_PACKAGE_kmod-mt7916-firmware is not set"
+            echo "# CONFIG_PACKAGE_kmod-mt76 is not set"
+            echo "# CONFIG_PACKAGE_kmod-mt76-core is not set"
+            echo "# CONFIG_PACKAGE_kmod-ath12k is not set"
+          } > .config
+
+          # extra_config 追加在末尾，必须拦住会把无线包重新打开的配置
+          if [ -n "${EXTRA}" ]; then
+            if printf '%s\n' "${EXTRA}" | grep -qE '^CONFIG_PACKAGE_(kmod-zte-mt7916-mtwifi|kmod-mt7915e|kmod-mt7916-firmware|kmod-mt76|kmod-mt76-core|kmod-ath12k)=y'; then
+              echo "错误：SG350H 无 Wi-Fi 硬件，extra_config 不能启用无线驱动"
+              exit 1
+            fi
+            printf '%s\n' "${EXTRA}" >> .config
+          fi
+
+          make defconfig
+
+          # 设备符号必须精确命中（profile 名 star_sg350h，前面带 star_）
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y" .config \
+            || { echo "star_sg350h profile 未生效，检查 target/board 配置"; exit 1; }
+
+          # 必备包：板级光口/PON 管理 + NPU 三层转发 + overlay 工具
+          for pkg in \
+            kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon \
+            kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun \
+            npu-qos sqm-npu-policy luci-app-zte-sqm zte-core \
+            ubi-utils nand-utils ; do
+            grep -q "CONFIG_PACKAGE_${pkg}=y" .config \
+              || { echo "缺少关键包: ${pkg}"; exit 1; }
+          done
+
+          # 无线包一律不允许出现
+          for pkg in kmod-zte-mt7916-mtwifi kmod-mt7915e kmod-mt7916-firmware kmod-mt76 kmod-mt76-core kmod-ath12k; do
+            if grep -q "CONFIG_PACKAGE_${pkg}=y" .config; then
+              echo "错误：检测到无线包 ${pkg}，SG350H 不应包含 Wi-Fi 驱动"
+              exit 1
+            fi
+          done
+
+          echo "=== 关键配置 ==="
+          grep -E "CONFIG_TARGET_zte_zx279133_DEVICE_|CONFIG_TARGET_ROOTFS_(SQUASHFS|INITRAMFS)|CONFIG_PACKAGE_(kmod-zte-npu-pon|kmod-zte-direct-ge|zte-pon-tools)" .config || true
+
+      - name: 预下载源码包
+        run: make download -j"$(nproc)" || make download -j1
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-sg350h
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 校验产物与包清单
+        if: success()
+        run: |
+          BIN_DIR="bin/targets/${TARGET_DIR}"
+          echo "=== 产物列表 ==="
+          ls -lh "${BIN_DIR}"
+
+          # 1) 两个镜像都必须在：sysupgrade-tar 主固件 + 独立 initramfs
+          ls "${BIN_DIR}"/*sysupgrade* >/dev/null 2>&1 \
+            || { echo "缺少 sysupgrade 固件"; exit 1; }
+          ls "${BIN_DIR}"/*initramfs* >/dev/null 2>&1 \
+            || { echo "缺少 initramfs 引导镜像（检查 CONFIG_TARGET_ROOTFS_INITRAMFS）"; exit 1; }
+
+          # 2) 主固件不能是空壳：sysupgrade-tar 至少应包含 kernel + rootfs
+          UPGRADE=$(ls -S "${BIN_DIR}"/*sysupgrade* | head -n 1)
+          SIZE=$(stat -c%s "${UPGRADE}")
+          echo "主固件: ${UPGRADE} (${SIZE} bytes)"
+          [ "${SIZE}" -gt 8388608 ] || { echo "主固件小于 8MiB，疑似构建不完整"; exit 1; }
+          if tar -tf "${UPGRADE}" >/dev/null 2>&1; then
+            tar -tvf "${UPGRADE}"
+          else
+            echo "提示：该固件不是 tar 封装，跳过内容检查"
+          fi
+
+          # 3) 包清单校验：PON/NPU 必须在内，无线必须不在
+          MANIFEST=$(find "${BIN_DIR}" -maxdepth 1 -name '*.manifest' | head -n 1)
+          if [ -n "${MANIFEST}" ]; then
+            echo "=== manifest 关键包 ==="
+            grep -E '^(kmod-zte-npu-pon|kmod-zte-direct-ge|zte-pon-tools|kmod-zte-npu|kmod-npu-tun|luci-app-zte-pon)' "${MANIFEST}" || true
+            for pkg in kmod-zte-npu-pon kmod-zte-direct-ge zte-pon-tools; do
+              grep -q "^${pkg} " "${MANIFEST}" \
+                || { echo "manifest 中没有 ${pkg}"; exit 1; }
+            done
+            if grep -qE '^(kmod-mt7915e|kmod-mt7916-firmware|kmod-mt76|kmod-ath12k) ' "${MANIFEST}"; then
+              echo "错误：manifest 中混入无线驱动"
+              exit 1
+            fi
+          else
+            echo "未生成 manifest，跳过包清单检查"
+          fi
+
+      - name: 收集固件
+        if: success()
+        run: |
+          mkdir -p out
+          find "bin/targets/${TARGET_DIR}" -maxdepth 1 -type f \
+            \( -name "*sysupgrade*" -o -name "*initramfs*" -o -name "*.itb" \
+               -o -name "*.bin" -o -name "*.manifest" -o -name "sha256sums" \) \
+            -exec cp -v {} out/ \;
+          ls -lh out
+
+      - name: 生成校验和与整合包
+        if: success()
+        run: |
+          cd out
+          TAG_SAFE=$(printf '%s' "${RELEASE_TAG}" | tr '/ ' '--')
+          TARBALL="immortalwrt-star-sg350h-${TAG_SAFE}.tar.gz"
+          rm -f "$TARBALL" SHA256SUMS sha256sums
+          tar --exclude="SHA256SUMS" --exclude="sha256sums" -czf "$RUNNER_TEMP/$TARBALL" .
+          mv "$RUNNER_TEMP/$TARBALL" "$TARBALL"
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name 'sha256sums' -print0 \
+            | sort -z | xargs -0 sha256sum > sha256sums
+          echo "=== 发布文件 ==="
+          ls -lh
+
+      - name: 上传固件
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-star-sg350h
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 GitHub Release
+        if: success() && (github.event_name == 'push' || github.event.inputs.publish_release == 'true')
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ImmortalWrt STAR SG350H ${{ env.RELEASE_TAG }}
+          body: |
+            STAR SG350H（福建星网锐捷 / ZX279133）ImmortalWrt 自动构建
+            - Commit: `${{ github.sha }}`
+            - Actions Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - 平台: `zte/zx279133`，Profile: `star_sg350h`，DTS: `zx279133-star-sg350h`
+            - 无线: 无（SG350H 无 Wi-Fi 硬件，构建已强制排除 mt76 / mtwifi / ath12k）
+            - 硬件: 10G XG-PON/10G-EPON 光口 + 1×2.5G（GPY211C）+ 3×1G + USB，512MiB RAM
+            - 分区: `32MiB` zxboot `kernel1` 纯 FIT 槽 + `211MiB` 共享 UBI
+            - 产物: squashfs-sysupgrade、initramfs 引导镜像、manifest、sha256sums
+
+            **刷机提示**：先用 `initramfs` 内存引导验证（不写 flash），确认 PON 注册、2.5G 口、LED 正常后，
+            再用 `sysupgrade` 落盘；原厂分区与 `parameter tags`/`wlan` 校准区勿动，刷机前务必备份。
+          files: out/*
+          generate_release_notes: false
+          draft: false
+          prerelease: false
