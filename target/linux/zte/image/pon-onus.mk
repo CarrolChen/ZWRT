@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZX279133 / ZX279132 XGPON / 10G-EPON ONU & Gateway Devices
-# (SoC-level NPU flowtable offload, unified NPU-SQM + 32 MiB se-ddr, BTTL SEC/TRNG,
+# (SoC-level NPU flowtable offload, unified NPU-SQM + 16 MiB se-hash, BTTL SEC/TRNG,
 # and CPUFreq are enabled across all PON ONUs; experimental_sqm defaults to 0 so
 # untouched installs stay on verified flat single-queue Q0 wire-speed fastpath)
 #
@@ -120,8 +120,7 @@ define Device/zte_g7615
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-meshd \
-	luci-app-zte-mesh
+	$(ZTE_WIFI_MESH_PACKAGES)
   # Keep zte,g7615-cmcc and zte,hx5-fm1pro OUT of SUPPORTED_DEVICES: third-party
   # stock-partition builds (CI_UBIPART=kernel2 under OEM U-Boot 2016.01) use
   # those board_names and would soft-brick if allowed to direct-sysupgrade a

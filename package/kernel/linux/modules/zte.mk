@@ -68,6 +68,21 @@ endef
 
 $(eval $(call KernelPackage,leds-zx279133-sr))
 
+define KernelPackage/leds-zx279133-ledboard
+  SUBMENU:=$(LEDS_MENU)
+  TITLE:=ZTE ZX279133 SR7420 front-panel RGB LED MCU
+  DEPENDS:=@TARGET_zte +kmod-i2c-core
+  KCONFIG:=CONFIG_LEDS_ZX279133_LEDBOARD=m
+  FILES:=$(LINUX_DIR)/drivers/leds/leds-zx279133-ledboard.ko
+  AUTOLOAD:=$(call AutoLoad,45,leds-zx279133-ledboard,1)
+endef
+
+define KernelPackage/leds-zx279133-ledboard/description
+ I2C front-panel RGB LED MCU driver for the ZTE ZXSLC SR7420.
+endef
+
+$(eval $(call KernelPackage,leds-zx279133-ledboard))
+
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT flowtable hardware offload
@@ -145,19 +160,34 @@ $(eval $(call KernelPackage,zte-npu-pon))
 
 define KernelPackage/npu-tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
-  TITLE:=NPU-accelerated universal TUN/TAP direct-injection driver
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
-  PROVIDES:=kmod-tun
-  KCONFIG:=CONFIG_TUN
-  FILES:=$(LINUX_DIR)/drivers/net/tun.ko
-  AUTOLOAD:=$(call AutoLoad,30,tun)
+  TITLE:=NPU-accelerated TUN/TAP metapackage
+  DEPENDS:=@TARGET_zte +kmod-tun +kmod-zte-npu
 endef
 
 define KernelPackage/npu-tun/description
- NPU-accelerated drop-in replacement for kmod-tun providing zero-sk_buff
- 64-frame batched XDP direct-injection (ndo_xdp_xmit), hardware L4 checksum
- offload propagation, and automatic multi-TUN discovery for Mihomo, EasyTier,
- Tailscale, Sing-box, OpenVPN, and standard /dev/net/tun applications.
+ Compatibility metapackage pulling in kmod-tun (carrying the ZTE NPU
+ ndo_xdp_xmit batched direct-injection fastpath) together with kmod-zte-npu
+ for Mihomo, EasyTier, Tailscale, Sing-box, OpenVPN, and /dev/net/tun apps.
 endef
 
 $(eval $(call KernelPackage,npu-tun))
+
+define KernelPackage/zte-zx279133-tdm
+  SUBMENU:=Sound Support
+  TITLE:=ZTE ZX279133 telephony PCM interface
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-sound-soc-core +kmod-regmap-mmio
+  KCONFIG:=CONFIG_SND_SOC_ZX279133_TDM=m \
+	CONFIG_SND_SIMPLE_CARD=m \
+	CONFIG_SND_SIMPLE_CARD_UTILS=m
+  FILES:=$(LINUX_DIR)/sound/soc/zte/snd-soc-zx279133-tdm.ko \
+	$(LINUX_DIR)/sound/soc/generic/snd-soc-simple-card-utils.ko \
+	$(LINUX_DIR)/sound/soc/generic/snd-soc-simple-card.ko
+  AUTOLOAD:=$(call AutoProbe,snd-soc-zx279133-tdm snd-soc-simple-card)
+endef
+
+define KernelPackage/zte-zx279133-tdm/description
+ Two-channel digital PCM and ASoC simple card support for ZX279133 boards.
+ Requires board-specific clock, reset, pin routing and codec descriptions.
+endef
+
+$(eval $(call KernelPackage,zte-zx279133-tdm))
