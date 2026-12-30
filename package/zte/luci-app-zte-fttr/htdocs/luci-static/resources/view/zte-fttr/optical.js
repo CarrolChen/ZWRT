@@ -19,15 +19,15 @@ return view.extend({
 		var onus = (data && data.onus) || [];
 
 		var budgetRows = onus.map(function(o) {
-			var loss = (isFinite(Number(olt.tx_dbm)) && isFinite(Number(o.onu_rx_dbm))) ?
+			var loss = (api.validDbm(olt.tx_dbm) && api.validDbm(o.onu_rx_dbm)) ?
 				((Number(olt.tx_dbm) - Number(o.onu_rx_dbm)).toFixed(2) + ' dB') : '--';
 			return E('tr', {}, [
 				E('td', {}, [ o.display_name || o.alias || o.sn ]),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
-				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm, o.online)), api.opticalFixMark(o) ]),
 				E('td', {}, loss),
-				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
+				E('td', {}, api.fmtDbm(o.olt_rx_dbm, o.online)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn ' + (o.blocked ? '' : 'zfttr-btn-danger'),
@@ -79,8 +79,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '1490nm 连续发光功率'), E('div', { 'class': 'zfttr-stat-v' }, api.fmtDbm(olt.tx_dbm)) ]),
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '激光器偏置电流'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.bias_ma)) ? (Number(olt.bias_ma).toFixed(2) + ' mA') : '--') ]),
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, 'BOSA 模块温度'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.temp_c)) ? (Number(olt.temp_c).toFixed(1) + ' °C') : '--') ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '供电电压 Vcc'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.vcc_v)) ? (Number(olt.vcc_v).toFixed(3) + ' V') : '--') ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '流氓常发光光猫检测'), E('div', { 'class': 'zfttr-stat-v' }, olt.rogue_alarm ? ('告警 (ONU #' + olt.rogue_slot + ')') : '正常') ])
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '供电电压 Vcc'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.vcc_v)) ? (Number(olt.vcc_v).toFixed(3) + ' V') : '--') ])
 				])
 			]),
 			E('div', { 'class': 'zfttr-card' }, [

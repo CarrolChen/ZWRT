@@ -574,6 +574,70 @@ if (type(src) != 'object') {
 	exit(1);
 }
 
+function auth_error(message) {
+	warn("prism-json: " + message + "\n");
+	exit(1);
+}
+
+function checked_users(users) {
+	if (type(users) != 'array')
+		auth_error("mixed/socks users must be an array");
+
+	let result = [];
+	for (let user in users) {
+		if (type(user) != 'object' || type(user.username) != 'string' ||
+		    type(user.password) != 'string' || !length(user.username) || !length(user.password))
+			auth_error("invalid mixed/socks credentials");
+		for (let prev in result)
+			if (prev.username == user.username)
+				auth_error("duplicate mixed/socks username");
+		push(result, { username: user.username, password: user.password });
+	}
+	return result;
+}
+
+// Never pool credentials from separate listeners into a single mixed inbound.
+let auth_inputs = [];
+if (override_en || 'socks_auth' in src) {
+	if ('inbounds' in src && type(src.inbounds) != 'array')
+		auth_error("inbounds must be an array");
+	for (let ib in (src.inbounds || [])) {
+		if (type(ib) != 'object')
+			auth_error("invalid inbound");
+		if (ib.type == 'mixed' || ib.type == 'socks')
+			push(auth_inputs, ib);
+	}
+}
+
+let mixed_users = [];
+if (override_en) {
+	for (let ib in auth_inputs) {
+		if (!('users' in ib))
+			continue;
+		let users = checked_users(ib.users);
+		if (!length(users))
+			continue;
+		if (length(mixed_users) && sprintf('%J', users) != sprintf('%J', mixed_users))
+			auth_error("conflicting mixed/socks users for one generated listener");
+		mixed_users = users;
+	}
+}
+
+// Legacy profile extension. Never pass the non-standard key to sing-box.
+if ('socks_auth' in src) {
+	if (override_en) {
+		if (!length(mixed_users))
+			mixed_users = checked_users([src.socks_auth]);
+	} else {
+		if (length(auth_inputs) != 1)
+			auth_error("socks_auth requires one mixed/socks inbound without override");
+		let ib = auth_inputs[0];
+		if (!('users' in ib) || !length(checked_users(ib.users)))
+			ib.users = checked_users([src.socks_auth]);
+	}
+	delete src.socks_auth;
+}
+
 if (!override_en) {
 	let out_raw = sprintf('%.2J\n', src);
 	let tmp_raw = dst_path + '.uc.' + (getenv('PRISM_PID') || '0');
@@ -822,12 +886,16 @@ if (dp_mode == 'hybrid') {
 	});
 }
 
-push(inbounds, {
+let mixed_in = {
 	type: 'mixed',
 	tag: 'mixed-in',
 	listen: listen_addr,
 	listen_port: mixed_port
-});
+};
+
+if (length(mixed_users))
+	mixed_in.users = mixed_users;
+push(inbounds, mixed_in);
 
 push(inbounds, {
 	type: 'direct',
@@ -844,6 +912,8 @@ if (length(cn_dns_lines) == 0)
 let proxy_dns_lines = split_lines(getenv('PRISM_PROXY_DNS') || '');
 if (length(proxy_dns_lines) == 0)
 	proxy_dns_lines = [ 'https://1.1.1.1/dns-query', 'tls://8.8.8.8:853' ];
+
+let node_dns_lines = split_lines(getenv('PRISM_NODE_DNS') || '');
 
 let dns_servers = [];
 let valid_dns_tags = {};
@@ -895,6 +965,18 @@ for (let i = 0; i < length(proxy_dns_lines); i++) {
 if (remote_dns_tag == null)
 	remote_dns_tag = direct_dns_tag;
 
+let node_dns_tag = null;
+for (let i = 0; i < length(node_dns_lines); i++) {
+	let t = (i == 0) ? 'dns-node' : ('dns-node-' + (i + 1));
+	let srv = parse_dns_server_url(node_dns_lines[i], t, '', bootstrap_ip_dns_tag, tag_map_lc, direct_tags);
+	if (srv) {
+		if (node_dns_tag == null)
+			node_dns_tag = t;
+		valid_dns_tags[t] = true;
+		push(dns_servers, srv);
+	}
+}
+
 let fakeip_srv = {
 	type: 'fakeip',
 	tag: 'dns-fakeip',
@@ -922,7 +1004,44 @@ if (length(local_fip_domains) > 0 || length(local_fip_suffixes) > 0 || length(lo
 	});
 }
 
-function sanitize_dialer_fields(obj) {
+// The DNS servers of the profile are not taken over, so a rule that names one needs
+// one of ours that asks the same way: through the proxy, or else directly (also for
+// a 'local' server).
+function remap_dns_tag(tag) {
+	if (exists(valid_dns_tags, tag))
+		return tag;
+	let servers = (type(src.dns) == 'object' && type(src.dns.servers) == 'array') ? src.dns.servers : [];
+	for (let srv in servers) {
+		if (type(srv) != 'object' || srv.tag != tag)
+			continue;
+		if (srv.detour != null)
+			return resolve_non_direct_detour(srv.detour) != '' ? remote_dns_tag : direct_dns_tag;
+		// Without a detour the format before 1.12 ("address") used the default outbound
+		if (type(srv.address) == 'string' && !match(srv.address, /^(local$|fakeip$|dhcp:|rcode:)/))
+			return remote_dns_tag;
+	}
+	return direct_dns_tag;
+}
+
+function is_domain_proxy_dialer(obj) {
+	if (type(obj) != 'object')
+		return false;
+	let ot = obj.type || '';
+	if (ot == '' || ot == 'direct' || ot == 'block' || ot == 'dns' || ot == 'selector' || ot == 'urltest')
+		return false;
+	if (type(obj.server) == 'string' && obj.server != '' && !is_ip_literal(obj.server))
+		return true;
+	if (type(obj.peers) == 'array') {
+		for (let peer in obj.peers) {
+			if (type(peer) == 'object' && type(peer.address) == 'string' &&
+			    peer.address != '' && !is_ip_literal(peer.address))
+				return true;
+		}
+	}
+	return false;
+}
+
+function sanitize_dialer_fields(obj, use_node_dns) {
 	if (type(obj) != 'object')
 		return;
 	if (exists(obj, 'detour')) {
@@ -932,25 +1051,45 @@ function sanitize_dialer_fields(obj) {
 		else
 			obj.detour = det;
 	}
+	let apply_node = use_node_dns && node_dns_tag != null && is_domain_proxy_dialer(obj);
+	let fallback_dr = apply_node ? node_dns_tag : bootstrap_ip_dns_tag;
 	if (exists(obj, 'domain_resolver')) {
 		if (type(obj.domain_resolver) == 'string') {
 			if (!exists(valid_dns_tags, obj.domain_resolver))
-				obj.domain_resolver = bootstrap_ip_dns_tag;
+				obj.domain_resolver = fallback_dr;
 		} else if (type(obj.domain_resolver) == 'object') {
 			let dr = shallow_clone_obj(obj.domain_resolver);
 			if (type(dr.server) != 'string' || !exists(valid_dns_tags, dr.server))
-				dr.server = bootstrap_ip_dns_tag;
+				dr.server = fallback_dr;
 			obj.domain_resolver = dr;
+		} else if (apply_node) {
+			obj.domain_resolver = node_dns_tag;
 		} else {
 			delete obj.domain_resolver;
 		}
+	} else if (apply_node) {
+		obj.domain_resolver = node_dns_tag;
 	}
 }
 
+// Endpoints and the sections that are taken over as they are can hold dialers at
+// any depth, for example an http_client
+function sanitize_nested_dialers(node, depth) {
+	if (depth > 8 || (type(node) != 'object' && type(node) != 'array'))
+		return node;
+	if (type(node) == 'object')
+		sanitize_dialer_fields(node, false);
+	for (let k, v in node)
+		sanitize_nested_dialers(v, depth + 1);
+	return node;
+}
+
 for (let ob in outbounds)
-	sanitize_dialer_fields(ob);
-for (let ep in endpoints)
-	sanitize_dialer_fields(ep);
+	sanitize_dialer_fields(ob, true);
+for (let ep in endpoints) {
+	sanitize_dialer_fields(ep, true);
+	sanitize_nested_dialers(ep, 0);
+}
 
 let http_clients = [];
 if (type(src.http_clients) == 'array') {
@@ -959,7 +1098,7 @@ if (type(src.http_clients) == 'array') {
 			continue;
 		let clean_hc = shallow_clone_obj(hc);
 		delete clean_hc.domain_strategy;
-		sanitize_dialer_fields(clean_hc);
+		sanitize_dialer_fields(clean_hc, false);
 		push(http_clients, clean_hc);
 	}
 }
@@ -1087,12 +1226,19 @@ if (length(acl_wan_cidrs) > 0) {
 	}
 }
 
+// Only the inbounds created above can still match. Hybrid mode adds tproxy-in.
+let inbound_tags = {};
+for (let ib in inbounds)
+	inbound_tags[ib.tag] = true;
+
 // Sanitize & preserve user route.rules (including nested logical sub-rules)
-function sanitize_rule_node(r, is_subrule, depth) {
+function sanitize_rule_node(r, depth, resolving, inverted) {
 	if (type(r) != 'object' || depth > 6)
 		return null;
 
+	let is_subrule = depth > 0;
 	if (!is_subrule) {
+		resolving = r.action == 'resolve';
 		if (r.action == 'sniff' && length(keys(r)) == 1)
 			return null;
 		if ((r.protocol == 'dns' || (type(r.protocol) == 'array' && length(r.protocol) == 1 && r.protocol[0] == 'dns')) &&
@@ -1100,28 +1246,37 @@ function sanitize_rule_node(r, is_subrule, depth) {
 			return null;
 	}
 
+	let action_keys = [ 'action', 'outbound', 'method', 'no_drop', 'sniffer', 'timeout', 'strategy', 'server',
+	                    'disable_cache', 'disable_optimistic_cache', 'rewrite_ttl', 'client_subnet' ];
 	let clean = {};
 	let has_match = false;
+	let resolve_all = !is_subrule && resolving;
+	inverted = inverted || r.invert === true;
 	let add_rs = [];
 
 	if (r.type == 'logical') {
 		if (type(r.rules) != 'array')
 			return null;
 		let sub_clean = [];
+		let mode = (lc(r.mode || '') == 'or') ? 'or' : 'and';
 		for (let sr in r.rules) {
-			let c_sr = sanitize_rule_node(sr, true, depth + 1);
+			let c_sr = sanitize_rule_node(sr, depth + 1, resolving, inverted);
 			if (c_sr)
 				push(sub_clean, c_sr);
+			// Removing a term from AND or a negated OR could resolve more
+			// connections than the profile asked for. Drop the branch instead.
+			else if (resolving && (mode == 'and' || inverted))
+				return null;
 		}
 		if (length(sub_clean) == 0)
 			return null;
 		clean.type = 'logical';
-		clean.mode = (lc(r.mode || '') == 'or') ? 'or' : 'and';
+		clean.mode = mode;
 		clean.rules = sub_clean;
 		if (r.invert === true)
 			clean.invert = true;
 		if (!is_subrule) {
-			for (let ak in [ 'action', 'outbound', 'method', 'no_drop', 'sniffer', 'timeout', 'strategy', 'server' ]) {
+			for (let ak in action_keys) {
 				if (exists(r, ak))
 					clean[ak] = r[ak];
 			}
@@ -1129,43 +1284,55 @@ function sanitize_rule_node(r, is_subrule, depth) {
 		has_match = true;
 	} else {
 		for (let k, v in r) {
-			if (k == 'inbound')
-				continue;
-			if (is_subrule && (k == 'action' || k == 'outbound' || k == 'method' || k == 'no_drop'))
-				continue;
-			if (k == 'geosite') {
-				let arr = (type(v) == 'array') ? v : [ v ];
-				for (let g in arr) {
-					if (type(g) == 'string' && (('geosite-' + lc(g)) in ruleset_tags))
-						add_unique_str(add_rs, 'geosite-' + lc(g));
+			// A bare resolve uses the default DNS server. Its options are not
+			// matches, even when an inbound or rule-set is filtered out below.
+			if (k in action_keys) {
+				if (is_subrule)
+					continue;
+				if (resolving) {
+					clean[k] = v;
+					continue;
 				}
-				continue;
 			}
-			if (k == 'geoip') {
-				let arr = (type(v) == 'array') ? v : [ v ];
-				for (let g in arr) {
-					if (type(g) != 'string')
-						continue;
-					if (lc(g) == 'private') {
-						clean.ip_is_private = true;
-						has_match = true;
-					} else if (('geoip-' + lc(g)) in ruleset_tags) {
-						add_unique_str(add_rs, 'geoip-' + lc(g));
-					}
+			if (k != 'type' && k != 'invert')
+				resolve_all = false;
+			if (k == 'inbound') {
+				if (!resolving)
+					continue;
+				let kept = [];
+				for (let tag in (type(v) == 'array') ? v : [ v ]) {
+					if (type(tag) == 'string' && exists(inbound_tags, tag))
+						add_unique_str(kept, tag);
+					else if (inverted)
+						return null;
 				}
-				continue;
-			}
-			if (k == 'rule_set_ipcidr_match_source') {
-				clean.rule_set_ip_cidr_match_source = v;
+				if (!length(kept))
+					return null;
+				clean.inbound = kept;
 				has_match = true;
 				continue;
 			}
-			if (k == 'rule_set') {
+			if (k == 'rule_set_ipcidr_match_source' || k == 'rule_set_ip_cidr_match_source')
+				continue;
+			if (k == 'rule_set' || k == 'geosite' || k == 'geoip') {
 				let arr = (type(v) == 'array') ? v : [ v ];
-				for (let rs_tag in arr) {
-					if (type(rs_tag) == 'string' && (rs_tag in ruleset_tags))
-						add_unique_str(add_rs, rs_tag);
+				let matched = false;
+				for (let g in arr) {
+					let tag = type(g) != 'string' ? null : (k == 'rule_set' ? g : k + '-' + lc(g));
+					if (k == 'geoip' && tag == 'geoip-private') {
+						clean.ip_is_private = true;
+						has_match = true;
+					} else if (tag != null && (tag in ruleset_tags)) {
+						add_unique_str(add_rs, tag);
+					} else {
+						if (resolving && inverted)
+							return null;
+						continue;
+					}
+					matched = true;
 				}
+				if (resolving && !matched)
+					return null;
 				continue;
 			}
 			if (k != 'action' && k != 'outbound' && k != 'method' && k != 'no_drop' && k != 'type' && k != 'invert')
@@ -1175,14 +1342,21 @@ function sanitize_rule_node(r, is_subrule, depth) {
 
 		if (length(add_rs) > 0) {
 			clean.rule_set = add_rs;
+			let source = r.rule_set_ip_cidr_match_source ?? r.rule_set_ipcidr_match_source;
+			if (source != null)
+				clean.rule_set_ip_cidr_match_source = source;
 			has_match = true;
 		}
 	}
 
-	if (!has_match)
+	if (!has_match && !resolve_all)
 		return null;
 	if (is_subrule)
 		return clean;
+
+	// Without the resolve step the IP rules below do not match a domain.
+	if (clean.action == 'resolve' && type(clean.server) == 'string' && clean.server != '')
+		clean.server = remap_dns_tag(clean.server);
 
 	if (type(clean.outbound) == 'string') {
 		let ob_tag = clean.outbound;
@@ -1210,7 +1384,7 @@ function sanitize_rule_node(r, is_subrule, depth) {
 
 if (type(src.route) == 'object' && type(src.route.rules) == 'array') {
 	for (let ur in src.route.rules) {
-		let sr = sanitize_rule_node(ur, false, 0);
+		let sr = sanitize_rule_node(ur, 0, false, false);
 		if (sr)
 			push(route_rules, sr);
 	}
@@ -1586,17 +1760,17 @@ let final_cfg = {
 };
 
 if (type(src.ntp) == 'object')
-	final_cfg.ntp = src.ntp;
+	final_cfg.ntp = sanitize_nested_dialers(src.ntp, 0);
 if (type(src.certificate) == 'object')
 	final_cfg.certificate = src.certificate;
 if (type(src.certificate_providers) == 'array' && length(src.certificate_providers) > 0)
-	final_cfg.certificate_providers = src.certificate_providers;
+	final_cfg.certificate_providers = sanitize_nested_dialers(src.certificate_providers, 0);
 if (length(http_clients) > 0)
 	final_cfg.http_clients = http_clients;
 if (length(endpoints) > 0)
 	final_cfg.endpoints = endpoints;
 if (type(src.services) == 'array' && length(src.services) > 0)
-	final_cfg.services = src.services;
+	final_cfg.services = sanitize_nested_dialers(src.services, 0);
 
 let rendered = sprintf('%.2J\n', final_cfg);
 let tmp_dst = dst_path + '.uc.' + (getenv('PRISM_PID') || '0');

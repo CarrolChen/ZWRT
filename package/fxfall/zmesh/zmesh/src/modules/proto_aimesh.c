@@ -421,6 +421,28 @@ static void close_tcp_conn(struct aimesh_tcp_conn *c)
 	c->fd = -1;
 }
 
+#ifndef ZMESH_MOD_BUILTIN
+/* All IR contexts share this runtime until the module is unloaded. */
+__attribute__((destructor)) static void aimesh_release_runtime(void)
+{
+	size_t i;
+
+	if (!g_am)
+		return;
+	if (g_am->udp_disc_fd >= 0)
+		(void)close(g_am->udp_disc_fd);
+	if (g_am->udp_cm_fd >= 0)
+		(void)close(g_am->udp_cm_fd);
+	if (g_am->tcp_cm_lfd >= 0)
+		(void)close(g_am->tcp_cm_lfd);
+	for (i = 0U; i < AIMESH_MAX_TCP_CONNS; ++i)
+		close_tcp_conn(&g_am->conns[i]);
+	zmesh_wipe_secret(g_am, sizeof(*g_am));
+	free(g_am);
+	g_am = NULL;
+}
+#endif
+
 static struct aimesh_runtime *ensure_runtime(void)
 {
 	size_t i;
@@ -685,7 +707,9 @@ static zmesh_err_t aimesh_decode(const struct zmesh_rx_frame *rx,
 		(void)snprintf(ev->node.name, sizeof(ev->node.name), "%.47s", lldp.sys_name);
 	if (lldp.sys_descr[0])
 		(void)snprintf(ev->node.fw_ver, sizeof(ev->node.fw_ver), "%.31s", lldp.sys_descr);
-	if (lldp.mgmt_ipv4[0])
+	if (lldp.mgmt_ipv4[0] &&
+	    strncmp(lldp.mgmt_ipv4, "127.", 4U) != 0 &&
+	    strcmp(lldp.mgmt_ipv4, "0.0.0.0") != 0)
 		(void)snprintf(ev->node.mgmt_ip, sizeof(ev->node.mgmt_ip), "%s", lldp.mgmt_ipv4);
 
 	ev->node.role = ZMESH_ROLE_AGENT;
@@ -833,7 +857,7 @@ static const char *akm_to_aimesh_auth(uint8_t akm_mask, const char *pass)
 	return "psk2";
 }
 
-static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
+__attribute__((noinline)) static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
 				      const struct zmesh_mod_host_api *host,
 				      bool is_rpt,
 				      char *out, size_t out_cap)
@@ -862,7 +886,7 @@ static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
 	return (size_t)n;
 }
 
-static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
+__attribute__((noinline)) static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
 				    uint32_t tlv_type,
 				    const char *json_str,
 				    uint8_t *out, size_t out_cap)
@@ -887,7 +911,7 @@ static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
 }
 
 /* Channels as the node reports them; nothing is assumed when it does not */
-static void am_take_channels(struct zmesh_node_ir *nd, const char *jb, size_t jlen)
+__attribute__((noinline)) static void am_take_channels(struct zmesh_node_ir *nd, const char *jb, size_t jlen)
 {
 	static const char *const k[2] = { "ch2g", "ch5g" };
 	uint8_t i;
@@ -908,7 +932,7 @@ static void am_take_channels(struct zmesh_node_ir *nd, const char *jb, size_t jl
 	}
 }
 
-static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
+__attribute__((noinline)) static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 					  const char *jb, size_t jlen)
 {
 	char b2[24] = "", b5[24] = "";
@@ -947,7 +971,7 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	am_take_channels(nd, jb, jlen);
 }
 
-static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
+__attribute__((noinline)) static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
 				 struct zmesh_node_ir *nd,
 				 const char *jb, size_t jlen)
 {
@@ -1064,6 +1088,19 @@ static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
 
 /* ---- TCP 7788 Handshake & Encrypted Message Processor ---- */
 
+__attribute__((noinline)) static int handle_tcp_req_ku(struct aimesh_runtime *am,
+						       struct aimesh_tcp_conn *c)
+{
+	uint8_t inner[AIMESH_TLV_HDR_LEN + 640];
+	size_t ilen = cm_tlv_pack(inner, sizeof(inner), CM_SUB_PUB_OR_NC,
+				  am->spki_pem, am->spki_pem_len);
+	if (ilen == 0U)
+		return -1;
+	c->tx_len = cm_tlv_pack(c->tx_buf, sizeof(c->tx_buf),
+				CM_TLV_RES_KU, inner, ilen);
+	return (c->tx_len > 0U) ? 0 : -1;
+}
+
 static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 			     const struct zmesh_mod_host_api *host,
 			     struct aimesh_tcp_conn *c,
@@ -1073,16 +1110,8 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 	c->tx_len = 0U;
 	c->tx_off = 0U;
 
-	if (tlv_type == CM_TLV_REQ_KU) {
-		uint8_t inner[AIMESH_TLV_HDR_LEN + 640];
-		size_t ilen = cm_tlv_pack(inner, sizeof(inner), CM_SUB_PUB_OR_NC,
-					  am->spki_pem, am->spki_pem_len);
-		if (ilen == 0U)
-			return -1;
-		c->tx_len = cm_tlv_pack(c->tx_buf, sizeof(c->tx_buf),
-					CM_TLV_RES_KU, inner, ilen);
-		return (c->tx_len > 0U) ? 0 : -1;
-	}
+	if (tlv_type == CM_TLV_REQ_KU)
+		return handle_tcp_req_ku(am, c);
 
 	if (tlv_type == CM_TLV_REQ_NC) {
 		uint8_t pt[128], ns[32], km[32], nc[32], sk_in[96];
